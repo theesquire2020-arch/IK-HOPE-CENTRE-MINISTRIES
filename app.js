@@ -14,6 +14,7 @@ let state = {
    activeMedicalSubTab: 'profiles',
    activeFinanceSubTab: 'ledger',
    googleSheetsUrl: '',
+   backendSetupPromise: null,
    dbConnected: false,
    charts: {},
    pendingAdminRegistration: false,
@@ -91,6 +92,7 @@ const DEFAULT_PRINT_PROFILE = {
 
 const DB_CACHE_KEY = 'oms_db_cache_v1';
 const DB_CACHE_TTL_MS = 5 * 60 * 1000;
+const BACKEND_SETUP_URL_KEY = 'oms_backend_setup_url_v1';
 const EXCHANGE_RATE_API_URL = 'https://open.er-api.com/v6/latest/KES';
 const EXCHANGE_RATE_CACHE_KEY = 'oms_exchange_rates_cache_v1';
 const EXCHANGE_RATE_REFRESH_INTERVAL_MS = 6 * 60 * 60 * 1000;
@@ -650,7 +652,7 @@ function initApp() {
    state.googleSheetsUrl = localStorage.getItem('oms_google_sheets_url') || DEFAULT_GOOGLE_SHEETS_URL;
    
    const savedAdminOtpEmail = localStorage.getItem('oms_admin_otp_email');
-   state.adminOtpEmail = 'theesquire2020@gmail.com';
+   state.adminOtpEmail = savedAdminOtpEmail || DEFAULT_ADMIN_OTP_EMAIL;
    const adminEmailInput = document.getElementById('settings-admin-otp-email');
    if (adminEmailInput) adminEmailInput.value = state.adminOtpEmail;
    
@@ -745,7 +747,67 @@ function initApp() {
      updateConnectionIndicator('online', 'Cached — syncing…');
    }
 
-   fetchCloudDatabase({ silent: true, background: true });
+    state.backendSetupPromise = ensureBackendSetup({ silent: true })
+      .catch(error => {
+        state.backendSetupError = error;
+        state.dbConnected = false;
+        updateConnectionIndicator('error', 'Database setup failed');
+        console.error('Backend setup failed:', error);
+        showToast(`Database setup failed: ${error.message}`, 'danger');
+        return false;
+      });
+    state.backendSetupPromise.then(ready => {
+      if (ready) fetchCloudDatabase({ silent: true, background: true });
+    });
+ }
+
+ async function ensureBackendSetup(options = {}) {
+   const url = (state.googleSheetsUrl || '').trim();
+   if (!url) throw new Error('Save the Google Apps Script URL before setting up the database.');
+   if (!options.force && localStorage.getItem(BACKEND_SETUP_URL_KEY) === url) return true;
+
+   const controller = new AbortController();
+   const timeoutId = window.setTimeout(() => controller.abort(), 20000);
+   try {
+     const response = await fetch(`${url}?action=setup`, {
+       mode: 'cors',
+       signal: controller.signal,
+       cache: 'no-store'
+     });
+     if (!response.ok) throw new Error(`Database setup returned HTTP ${response.status}.`);
+
+     const result = await response.json();
+     if (!result.success) throw new Error(result.error || result.message || 'The backend could not initialize the database.');
+
+     try {
+       localStorage.setItem(BACKEND_SETUP_URL_KEY, url);
+     } catch (storageError) {
+       console.warn('Database is initialized, but setup status could not be cached:', storageError);
+     }
+
+     const created = Array.isArray(result.created) ? result.created.length : 0;
+     if (!options.silent) {
+       showToast(created ? `Database ready; created ${created} sheet${created === 1 ? '' : 's'}.` : 'Database setup complete.', 'success');
+     }
+     return true;
+   } finally {
+     window.clearTimeout(timeoutId);
+   }
+ }
+
+ async function waitForBackendSetup() {
+   if (!state.googleSheetsUrl || !state.googleSheetsUrl.trim()) return true;
+   try {
+     const ready = state.backendSetupPromise
+       ? await state.backendSetupPromise
+       : await ensureBackendSetup({ silent: true });
+     if (!ready) throw state.backendSetupError || new Error('Database setup is not complete.');
+     return true;
+   } catch (error) {
+     state.backendSetupError = error;
+     showToast(`Cannot continue until the database is ready: ${error.message}`, 'danger');
+     return false;
+   }
  }
 
 // --- SECURE AUTHENTICATION FLOWS (Web Crypto SHA-256) ---
@@ -836,6 +898,10 @@ async function handleAuthLogin() {
   }
    
   showHUD(true, 'Verifying credentials...');
+  if (!await waitForBackendSetup()) {
+    showHUD(false);
+    return;
+  }
    
   const passwordHash = await hashPassword(password);
    
@@ -847,6 +913,14 @@ async function handleAuthLogin() {
         password: password
       });
       if (result.success) {
+        if (result.otpRequired) {
+          state.pendingAdminRegistration = false;
+             updateAdminOtpPrompt(result.otpEmail, 'sign-in');
+          switchAuthTab('otp');
+             showToast('Enter the verification code sent to the designated admin email to finish signing in.', 'info');
+          return;
+        }
+        if (!result.user) throw new Error('The backend did not return a user after successful login.');
         state.currentUser = result.user;
         completeLoginFlow();
       } else {
@@ -888,10 +962,19 @@ async function handleAuthSignUp() {
     showToast('All fields are required!', 'danger');
     return;
   }
-  
 
+  const isAdminRegistration = role.trim().toLowerCase() === 'admin';
+  if (isAdminRegistration && (!state.googleSheetsUrl || !state.googleSheetsUrl.trim())) {
+    showToast('Admin registration requires the cloud backend so the OTP can be sent and verified.', 'danger');
+    return;
+  }
   
   showHUD(true, 'Registering account...');
+
+  if (!await waitForBackendSetup()) {
+    showHUD(false);
+    return;
+  }
   
   const passwordHash = await hashPassword(password);
   
@@ -905,10 +988,15 @@ async function handleAuthSignUp() {
         role: role
       });
       if (result.success) {
+        if (isAdminRegistration && !result.otpRequired) {
+          showToast('Admin registration was blocked because the backend did not require OTP verification.', 'danger');
+          return;
+        }
         if (result.otpRequired) {
           state.pendingAdminRegistration = true;
+          updateAdminOtpPrompt(result.otpEmail, 'registration');
           switchAuthTab('otp');
-          showToast('Enter the 6-digit code sent to the super admin email to complete Admin registration.', 'info');
+          showToast('Enter the 6-digit code sent to the designated admin email to complete Admin registration.', 'info');
           document.getElementById('auth-signup-form').reset();
         } else {
           const userRecord = {
@@ -929,8 +1017,13 @@ async function handleAuthSignUp() {
         showToast(result.error || 'Registration failed.', 'danger');
       }
     } catch (err) {
-      console.warn("Cloud registration failed, falling back to local mock storage.", err);
-      handleLocalSignUp(fullName, email, passwordHash, role);
+      if (isAdminRegistration) {
+        console.error('Admin registration requires successful cloud OTP delivery:', err);
+        showToast(`Admin registration was not completed because OTP verification is unavailable: ${err.message}`, 'danger');
+      } else {
+        console.warn("Cloud registration failed, falling back to local mock storage.", err);
+        handleLocalSignUp(fullName, email, passwordHash, role);
+      }
     } finally {
       showHUD(false);
     }
@@ -941,6 +1034,11 @@ async function handleAuthSignUp() {
 }
 
 function handleLocalSignUp(fullName, email, passwordHash, role) {
+  if (String(role).trim().toLowerCase() === 'admin') {
+    showToast('Admin accounts must be registered through the cloud backend and verified by OTP.', 'danger');
+    return;
+  }
+
   if (!state.db.users) {
     state.db.users = [];
   }
@@ -978,7 +1076,8 @@ async function handleAuthOTPVerify() {
     try {
       const result = await postCloudAction({
         action: 'verifyAdminOTP',
-        otp: otp
+        otp: otp,
+        purpose: state.pendingAdminRegistration ? 'registration' : 'login'
       });
       if (result.success && result.user) {
         state.pendingAdminRegistration = false;
@@ -987,6 +1086,7 @@ async function handleAuthOTPVerify() {
       } else {
         showToast(result.error || 'Invalid or expired OTP code.', 'danger');
       }
+
     } catch (err) {
       console.warn('Cloud OTP verification failed.', err);
       showToast('OTP verification requires a cloud connection.', 'danger');
@@ -997,6 +1097,14 @@ async function handleAuthOTPVerify() {
     showToast('OTP verification requires a cloud connection.', 'danger');
     showHUD(false);
   }
+}
+
+function updateAdminOtpPrompt(email, purpose) {
+  const prompt = document.getElementById('auth-otp-message');
+  if (!prompt) return;
+  const destination = email || state.adminOtpEmail || DEFAULT_ADMIN_OTP_EMAIL;
+  const action = purpose === 'registration' ? 'create the Admin account' : 'sign in';
+  prompt.textContent = `A one-time 6-digit verification code was sent to ${destination}. Enter it to ${action}.`;
 }
 
 function completeLoginFlow(options = {}) {
@@ -1486,9 +1594,11 @@ function applySheetSettings() {
     }
   });
 
-  if (settings.google_sheets_url) {
+  const savedLocalUrl = localStorage.getItem('oms_google_sheets_url');
+  const configuredUrl = savedLocalUrl || settings.google_sheets_url;
+  if (configuredUrl) {
     // Validate and fix the URL (prevent duplication)
-    let url = settings.google_sheets_url.toString().trim();
+    let url = configuredUrl.toString().trim();
     // If URL is duplicated, extract the valid one
     if (url.includes('exechttps://')) {
       url = url.split('exechttps://')[0] + 'exec';
@@ -1668,6 +1778,7 @@ async function cloudSaveRecord(sheetName, record, keyColumn = 'id') {
       state.dbConnected = true;
       updateConnectionIndicator('online', 'Connected to Cloud');
       showToast(`${sheetName} record saved online!`, 'success');
+      return true;
     } catch (err) {
       console.error('Cloud save failed:', err);
       if (err.message.includes('CORS') || err.message.includes('Failed to fetch')) {
@@ -1675,9 +1786,11 @@ async function cloudSaveRecord(sheetName, record, keyColumn = 'id') {
       } else {
         showToast(`Cloud write failed: ${err.message}. Stored locally.`, 'warning');
       }
+      return false;
     }
   } else {
     showToast(`Stored locally inside offline workspace.`, 'info');
+    return false;
   }
 }
 
@@ -4981,7 +5094,17 @@ async function saveSettingsUrl() {
   state.googleSheetsUrl = inputUrl;
   document.getElementById('settings-url-input').value = inputUrl;
   localStorage.setItem('oms_google_sheets_url', inputUrl);
-  
+
+  state.backendSetupPromise = ensureBackendSetup({ force: true, silent: true })
+    .catch(error => {
+      state.backendSetupError = error;
+      return false;
+    });
+  if (!await state.backendSetupPromise) {
+    showToast(`Database setup failed: ${state.backendSetupError.message}`, 'danger');
+    return;
+  }
+
   await cloudSaveRecord('App_Settings', makeAppSetting('google_sheets_url', inputUrl), 'key');
   
   showToast('Apps Script URL Saved. Testing connection...', 'info');
@@ -4996,18 +5119,11 @@ async function runAutoSetupSheets() {
   
   showHUD(true, 'Running Database Auto-Setup...');
   try {
-    const response = await fetch(`${state.googleSheetsUrl}?action=setup`, {
-      method: 'GET',
-      mode: 'cors'
-    });
-    const result = await response.json();
-    
-    if (result.success) {
-      showToast('Database setup complete! All sheets created!', 'success');
-      await loadDatabase();
-    } else {
-      throw new Error(result.error || 'Setup failed');
-    }
+    state.backendSetupPromise = ensureBackendSetup({ force: true, silent: true });
+    await state.backendSetupPromise;
+    state.backendSetupError = null;
+    showToast('Database setup complete! Sheets and admin login are ready.', 'success');
+    await fetchCloudDatabase({ silent: true, bypassCache: true });
   } catch (err) {
     console.error('Auto-setup failed:', err);
     showToast(`Auto-setup failed: ${err.message}`, 'danger');
@@ -5027,10 +5143,23 @@ async function saveAdminOtpEmail() {
     return;
   }
 
+  const previousEmail = state.adminOtpEmail || DEFAULT_ADMIN_OTP_EMAIL;
+  const previousSettings = Array.isArray(state.db.app_settings)
+    ? state.db.app_settings.map(setting => ({ ...setting }))
+    : [];
+  const saved = await cloudSaveRecord('App_Settings', makeAppSetting('admin_otp_email', email), 'key');
+  if (!saved) {
+    state.db.app_settings = previousSettings;
+    state.adminOtpEmail = previousEmail;
+    localStorage.setItem('oms_admin_otp_email', previousEmail);
+    input.value = previousEmail;
+    renderActiveTab();
+    showToast('The OTP email was not changed. Connect to the cloud backend and try again.', 'danger');
+    return;
+  }
+
   state.adminOtpEmail = email;
   localStorage.setItem('oms_admin_otp_email', email);
-
-  await cloudSaveRecord('App_Settings', makeAppSetting('admin_otp_email', email), 'key');
   showToast(`Admin OTP email updated to ${email}`, 'success');
 }
 
@@ -5119,28 +5248,6 @@ async function testConnectionSilently() {
     console.warn('Auto-connect failed (will use local data):', err);
     state.dbConnected = false;
     updateConnectionIndicator('offline', 'Local Mode - No Connection');
-  }
-}
-
-async function runAutoSetupSheets() {
-  const url = DEFAULT_GOOGLE_SHEETS_URL;
-  
-  showHUD(true, 'Initializing table layouts on Google Sheets...');
-  try {
-    const res = await fetch(`${url}?action=setup`);
-    const data = await res.json();
-    if (data.success) {
-      const total = data.totalSheets || 12;
-      const created = data.created ? data.created.length : 0;
-      showToast(`All ${total} spreadsheet tables initialized! (${created} newly created)`, 'success');
-    } else {
-      throw new Error(data.error);
-    }
-  } catch(err) {
-    console.error(err);
-    showToast('Setup aborted. Check Google Apps Script configuration.', 'danger');
-  } finally {
-    showHUD(false);
   }
 }
 
