@@ -116,6 +116,10 @@ function doPost(e) {
     if (data.action === 'saveRecord') {
       return jsonResponse(saveRecord(ss, data));
     }
+
+    if (data.action === 'bulkSave') {
+      return jsonResponse(bulkSave(ss, data));
+    }
     
     // Delete record action
     if (data.action === 'deleteRecord') {
@@ -204,6 +208,7 @@ function createSheetWithHeaders(ss, sheetName) {
     'Academic_Reports': ['ID', 'ChildID', 'Term', 'Subject', 'Grade', 'Comments', 'ReportDate', 'LastModified'],
     'Medical_Records': ['ChildID', 'BloodType', 'Allergies', 'ChronicConditions', 'VaccinationsJson', 'DoctorVisitsJson', 'DispensedMedsJson', 'LastModified'],
     'Finances': ['ID', 'TransactionDate', 'Category', 'Description', 'Amount', 'Type', 'Reference', 'LastModified'],
+    'Budget_Proposals': ['id', 'category', 'amount', 'spent', 'period', 'notes', 'updatedAt'],
     'Donations': ['ID', 'DonorName', 'DonorEmail', 'Amount', 'DonationDate', 'Type', 'Notes', 'LastModified'],
     'App_Settings': ['ID', 'SettingKey', 'SettingValue', 'DisplayCurrency', 'ExchangeRates', 'LastModified'],
     'Users': ['ID', 'Email', 'PasswordHash', 'FullName', 'Role', 'CreatedDate', 'LastModified']
@@ -301,6 +306,33 @@ function saveRecord(ss, data) {
   }
 }
 
+function bulkSave(ss, data) {
+  const sheetName = data.sheetName;
+  const records = data.records;
+  if (!sheetName || !Array.isArray(records) || records.length === 0) {
+    return { success: false, error: 'bulkSave requires a sheetName and non-empty records array.' };
+  }
+
+  let savedCount = 0;
+  for (const record of records) {
+    const result = saveRecord(ss, {
+      sheetName: sheetName,
+      record: record,
+      keyColumn: data.keyColumn || 'id'
+    });
+    if (!result.success) {
+      return {
+        success: false,
+        error: result.error || 'A record could not be saved.',
+        savedCount: savedCount
+      };
+    }
+    savedCount++;
+  }
+
+  return { success: true, sheetName: sheetName, savedCount: savedCount };
+}
+
 /**
  * Delete record from specific sheet
  */
@@ -355,7 +387,7 @@ function readAllSheets(ss) {
   try {
     ss = resolveDatabaseSpreadsheet(ss);
     const sheetNames = ['Children', 'Rooms', 'Food_Inventory', 'Daily_Meals', 'School_Enrollment', 
-                        'School_Fees', 'Academic_Reports', 'Medical_Records', 'Finances', 'Donations', 
+                        'School_Fees', 'Academic_Reports', 'Medical_Records', 'Finances', 'Budget_Proposals', 'Donations', 
                         'App_Settings', 'Users'];
 
     if (sheetNames.some(sheetName => !ss.getSheetByName(sheetName))) {
@@ -461,20 +493,6 @@ function loginUser(ss, data) {
     return { success: false, error: "Invalid email or password" };
   }
   
-// For admin, require OTP - ALWAYS sent to super admin email
-   if (user[roleIndex] === 'Admin') {
-     const otpResult = issueAndSendAdminOtp(DEFAULT_ADMIN_OTP_EMAIL, email);
-     if (!otpResult.success) return otpResult;
-
-     return { 
-       success: true, 
-       otpRequired: true, 
-       message: "OTP required for admin login. Code sent to super admin email.",
-       otpEmail: DEFAULT_ADMIN_OTP_EMAIL,
-       registeredAdmin: email
-     };
-   }
-  
   return {
     success: true,
     otpRequired: false,
@@ -568,14 +586,14 @@ function verifyAdminOTP(ss, data) {
     return { success: false, error: "Invalid OTP code" };
   }
 
-  cache.remove(getOtpCacheKey(otpKey));
-  cache.remove(getOtpLoginEmailCacheKey(otpKey));
-
   // Get user by the registered admin email (not the super admin email)
   const user = getUserByEmail(ss, registeredAdminEmail);
   if (!user || user.role !== 'Admin') {
     return { success: false, error: 'Admin account not found for OTP verification' };
   }
+  cache.remove(getOtpCacheKey(otpKey));
+  cache.remove(getOtpLoginEmailCacheKey(otpKey));
+
   return {
     success: true,
     user: {
@@ -782,6 +800,10 @@ function runSetup(ss) {
     {
       name: 'Finances',
       headers: ['ID', 'TransactionDate', 'Category', 'Description', 'Amount', 'Type', 'Reference', 'LastModified']
+    },
+    {
+      name: 'Budget_Proposals',
+      headers: ['id', 'category', 'amount', 'spent', 'period', 'notes', 'updatedAt']
     },
     {
       name: 'Donations',
